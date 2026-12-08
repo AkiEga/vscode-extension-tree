@@ -6,14 +6,14 @@ on:
     - cron: "30 2 * * 1"
 
 permissions:
-  contents: write
-  pull-requests: write
-  security-events: read
+  contents: read
 
 jobs:
-  npm-audit-fix:
-    name: Apply npm security fixes
+  update-dependencies:
+    name: Apply compatible npm security updates
     runs-on: ubuntu-latest
+    outputs:
+      has_updates: ${{ steps.changes.outputs.has_updates }}
 
     steps:
       - name: Check out code
@@ -25,60 +25,121 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: Count open Dependabot alerts
-        id: alerts
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          count=$(gh api "/repos/${{ github.repository }}/dependabot/alerts?state=open&per_page=100" --jq 'length')
-          echo "count=$count" >> "$GITHUB_OUTPUT"
-          echo "open dependabot alerts: $count"
-
       - name: Install dependencies
-        if: steps.alerts.outputs.count != '0'
         run: npm ci
 
-      - name: Apply audit fixes to lockfile
-        if: steps.alerts.outputs.count != '0'
+      - name: Apply non-breaking audit fixes
+        id: audit
         run: npm audit fix --package-lock-only
+        continue-on-error: true
 
-      - name: Build extension after dependency updates
-        if: steps.alerts.outputs.count != '0'
+      - name: Check for lockfile updates
+        id: changes
+        run: |
+          if git diff --quiet -- package-lock.json; then
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+            echo "No compatible npm security updates are available."
+          else
+            echo "has_updates=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fail if audit failed without producing updates
+        if: steps.audit.outcome == 'failure' && steps.changes.outputs.has_updates != 'true'
+        run: |
+          echo "npm audit fix failed without producing a lockfile candidate." >&2
+          exit 1
+
+      - name: Upload updated lockfile
+        if: steps.changes.outputs.has_updates == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: security-update
+          path: package-lock.json
+          if-no-files-found: error
+
+  validate:
+    name: Validate (${{ matrix.os }})
+    needs: update-dependencies
+    if: needs.update-dependencies.outputs.has_updates == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Download updated lockfile
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: security-update
+
+      - name: Install updated dependencies
+        run: npm ci
+
+      - name: Build VS Code extension
         run: npm run package
 
-      - name: Run tests after dependency updates
-        if: steps.alerts.outputs.count != '0'
+      - name: Run tests on Linux
+        if: runner.os == 'Linux'
+        run: xvfb-run -a npm test
+
+      - name: Run tests on Windows
+        if: runner.os == 'Windows'
         run: npm test
 
+  create-pull-request:
+    name: Create security update pull request
+    needs:
+      - update-dependencies
+      - validate
+    if: needs.update-dependencies.outputs.has_updates == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Download updated lockfile
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: security-update
+
       - name: Create pull request
-        if: steps.alerts.outputs.count != '0'
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           add-paths: |
             package-lock.json
-            package.json
           branch: automation/dependabot-security-fix
           delete-branch: true
-          title: "chore: apply npm security fixes"
+          title: "fix: apply compatible npm security updates"
           commit-message: |
-            chore: apply npm security fixes
+            fix: apply compatible npm security updates
 
             Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
           body: |
             ## Summary
-            - apply `npm audit fix --package-lock-only` updates for security advisories
-            - keep dependency updates constrained to npm manifests
-            - validate extension build after updates
+            - apply npm's non-breaking security fixes to `package-lock.json`
+            - leave `package.json` unchanged
+            - some findings may remain if their fixes require incompatible updates; review the audit output
 
             ## Test results
-            - ✅ `npm run package` passed in this workflow run
-            - ✅ `npm test` passed in this workflow run
-            - ✅ `npm audit fix --package-lock-only` executed successfully
+            - `npm ci`, `npm run package`, and `npm test` passed on Linux and Windows before this PR was created
 
             Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
             This PR was generated automatically by the `Dependabot security fix` workflow.
-          labels: |
-            dependencies
-            security
