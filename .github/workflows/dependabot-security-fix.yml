@@ -33,6 +33,7 @@ jobs:
           set +e
           npm audit fix --package-lock-only --json > npm-audit-fix.json
           audit_exit_code=$?
+          cat npm-audit-fix.json
           set -e
 
           if [[ "$audit_exit_code" -eq 0 ]]; then
