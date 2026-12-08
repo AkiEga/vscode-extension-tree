@@ -9,10 +9,17 @@ on:
 
 jobs:
   build:
-    name: Build extension
-    runs-on: ubuntu-latest
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
 
     steps:
       - name: Check out code
@@ -25,7 +32,15 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
       - name: Build VS Code extension
         run: npm run package
+
+      - name: Run tests on Linux
+        if: runner.os == 'Linux'
+        run: xvfb-run -a npm test
+
+      - name: Run tests on Windows
+        if: runner.os == 'Windows'
+        run: npm test
