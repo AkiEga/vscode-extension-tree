@@ -29,9 +29,32 @@ jobs:
         run: npm ci
 
       - name: Apply non-breaking audit fixes
-        id: audit
-        run: npm audit fix --package-lock-only
-        continue-on-error: true
+        run: |
+          set +e
+          npm audit fix --package-lock-only --json > npm-audit-fix.json
+          audit_exit_code=$?
+          set -e
+
+          if [[ "$audit_exit_code" -eq 0 ]]; then
+            exit 0
+          fi
+
+          if node -e '
+            const { audit } = JSON.parse(require("node:fs").readFileSync("npm-audit-fix.json", "utf8"));
+            const hasRemainingVulnerabilities =
+              typeof audit?.auditReportVersion === "number"
+              && typeof audit.vulnerabilities === "object"
+              && Number.isInteger(audit.metadata?.vulnerabilities?.total)
+              && audit.metadata.vulnerabilities.total > 0;
+            process.exit(hasRemainingVulnerabilities ? 0 : 1);
+          '; then
+            echo "npm audit completed with vulnerabilities remaining; checking for compatible lockfile updates."
+            exit 0
+          fi
+
+          echo "npm audit fix failed before returning a completed audit report." >&2
+          cat npm-audit-fix.json >&2
+          exit "$audit_exit_code"
 
       - name: Check for lockfile updates
         id: changes
@@ -42,12 +65,6 @@ jobs:
           else
             echo "has_updates=true" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Fail if audit failed without producing updates
-        if: steps.audit.outcome == 'failure' && steps.changes.outputs.has_updates != 'true'
-        run: |
-          echo "npm audit fix failed without producing a lockfile candidate." >&2
-          exit 1
 
       - name: Upload updated lockfile
         if: steps.changes.outputs.has_updates == 'true'
